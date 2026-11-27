@@ -17,9 +17,10 @@ const OWNER_COLLECTIONS = ["trips", "entries", "clients", "drivers", "fuel", "in
 const STAFF_ACTIONS = { status: 1, login: 1, push: 1, pull: 1, nextinv: 1, newinvoice: 1 };                        // every other action is owner only
 const STAFF_COLLECTIONS = { trips: 1, entries: 1, clients: 1, drivers: 1, fuel: 1, invoices: 1 };   // staff can add invoices; settings are read-only for staff
 // Staff may read and write every entry kind (payments, expenses, wages, vehicle details ...).
-const STAFF_SETTINGS = ["name", "owner", "address", "phone", "email", "gst", "gstRate", "sac", "prefix", "queries", "freeHrs", "haltRate", "remDays", "payGrace", "payGap", "sign",
+const STAFF_SETTINGS = ["name", "owner", "address", "phone", "email", "gst", "gstRate", "sac", "prefix", "queries", "freeHrs", "haltRate", "remDays", "payGrace", "payGap",
   "bankLabel", "bankAcName", "bankName", "bankBranch", "bankAcNo", "bankIfsc", "gpay", "bank2", "bank3"];   // read-only for staff, so invoices can show the bank details
 // Per collection: staff may CREATE new records, but may only EDIT existing ones where listed here.
+const TRIP_PREFIX = "LNT";                                  // trip numbers: LNT-0001, LNT-0002 ... one running sequence, never reused
 const INVOICE_DELETE_MS = 60 * 60 * 1000;   // an invoice can be deleted only within 1 hour of being made (keeps numbers in order)
 const STAFF_CAN_EDIT = { trips: 1, fuel: 1, entries: 1, clients: 1, drivers: 1 };       // invoices: add only. Staff can never delete anything.
 
@@ -62,6 +63,7 @@ function route(b) {
   if (a === "archivemark") return archiveMark(b);            // owner only           // owner only (not in STAFF_ACTIONS)
   if (a === "nextinv") return nextInv();
   if (a === "newinvoice") return newInvoice(b, who);
+  if (a === "numbertrips") return numberTrips(b, who);
   return { ok: false, error: "unknown action" };
 }
 
@@ -443,8 +445,18 @@ function push(b, who) {
     const rej = chk.rej.concat(conflicts, locked);
     const now = Date.now();
     const adds = [], updates = [], newPos = {};
+    // Trip numbers. A new trip gets the next LNT number here (inside the lock, so two phones never share one);
+    // a trip that already has a number keeps it, whatever the phone sends.
+    let tripSeq = Number(props().getProperty("tripSeq") || 0), tripSeqNew = tripSeq;
+    chk.allowed.forEach(function (o) { if (who.role === "owner" && String(o.c) === "trips" && !o.del && o.data && o.data.no) tripSeqNew = Math.max(tripSeqNew, tripSeqOf(o.data.no)); });
     chk.allowed.forEach(function (o) {
       const c = String(o.c), id = String(o.id), key = c + "|" + id;
+      if (c === "trips" && !o.del && o.data && typeof o.data === "object") {
+        let oldNo = "";
+        if (index[key]) { try { oldNo = String(JSON.parse(String(sh.getRange(index[key], 4).getValue())).no || ""); } catch (e) { /* none */ } }
+        if (oldNo) o.data.no = oldNo;
+        else if (!o.data.no || who.role !== "owner") { tripSeqNew++; o.data.no = tripNoFmt(tripSeqNew); }
+      }
       if (OWNER_COLLECTIONS.indexOf(c) < 0) { rej.push(key); return; }
       if (!o.del && (typeof o.data !== "object" || o.data === null)) { rej.push(key); return; }
       const row = [key, c, id, o.del ? "" : JSON.stringify(o.data), now, o.del ? 1 : 0];
@@ -452,6 +464,8 @@ function push(b, who) {
       else if (key in newPos) adds[newPos[key]] = row;               // same new record twice in one push: keep the latest
       else { newPos[key] = adds.length; adds.push(row); }
     });
+
+    if (tripSeqNew > tripSeq) props().setProperty("tripSeq", String(tripSeqNew));
 
     // Old versions are read BEFORE writing, for the change log.
     let olds = {};
@@ -540,14 +554,38 @@ function invoiceInfo(sh) {
     } catch (e) { /* keep the defaults */ }
   }
   let mx = 0;
+  // Only collective numbers such as LNT-2611-011 count. A single-trip invoice carries the trip number (LNT-0110) and must not move this sequence.
+  const re = new RegExp("^" + prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "-\\d{4}-(\\d+)$");
   live.forEach(function (no) {
-    if (no.indexOf(prefix + "-") !== 0) return;
-    const m = no.match(/-(\d+)$/);
+    const m = String(no).match(re);
     if (m && Number(m[1]) > mx) mx = Number(m[1]);
   });
   const seq = Math.max(nextSet, mx + 1);
   const no = prefix + "-" + Utilities.formatDate(new Date(), TZ, "yyMM") + "-" + String(seq).padStart(3, "0");
   return { no: no, index: index };
+}
+function tripSeqOf(no) { const m = String(no || "").match(/-(\d+)$/); return m ? Number(m[1]) : 0; }
+function tripNoFmt(k) { return TRIP_PREFIX + "-" + String(k).padStart(4, "0"); }
+// Owner only, run once: numbers the trips that were made before trip numbers existed, oldest first. Trips that already have a number are not touched.
+function numberTrips(b, who) {
+  return withLock(function () {
+    const sh = sheet(), last = sh.getLastRow();
+    if (last < 2) return { ok: true, n: 0 };
+    const rng = sh.getRange(2, 1, last - 1, 6), v = rng.getValues();
+    let seq = Number(props().getProperty("tripSeq") || 0);
+    const todo = [];
+    v.forEach(function (r, i) {
+      if (r[1] !== "trips" || isDel(r[5])) return;
+      let d; try { d = JSON.parse(String(r[3])); } catch (e) { return; }
+      if (d && d.no) seq = Math.max(seq, tripSeqOf(d.no)); else if (d) todo.push({ i: i, d: d });
+    });
+    todo.sort(function (a, b) { const x = String(a.d.date || ""), y = String(b.d.date || ""); return x < y ? -1 : x > y ? 1 : (Number(a.d.id) || 0) - (Number(b.d.id) || 0); });
+    const now = Date.now();
+    todo.forEach(function (t) { seq++; t.d.no = tripNoFmt(seq); v[t.i][3] = JSON.stringify(t.d); v[t.i][4] = now; });
+    if (todo.length) rng.setValues(v);
+    props().setProperty("tripSeq", String(seq));
+    return { ok: true, n: todo.length };
+  });
 }
 function nextInv() { return { ok: true, no: invoiceInfo(sheet()).no }; }
 // The same trip must never get two invoice numbers (for example from two phones, or from tapping again days later).
@@ -574,13 +612,19 @@ function newInvoice(b, who) {
       const dup = findTripInvoice(sh, d.client, String(d.trip));
       if (dup) return { ok: true, rec: dup.rec, ts: dup.ts, existing: true };
     }
-    if (String(d.no) !== info.no) return { ok: false, taken: true, next: info.no, error: "That invoice number was just used on another phone." };
+    let no = info.no;
+    if (String(d.trip || "") !== "") {                              // a single-trip invoice carries the trip's own number
+      const tk = "trips|" + String(d.trip); let tno = "";
+      if (info.index[tk]) { try { tno = String(JSON.parse(String(sh.getRange(info.index[tk], 4).getValue())).no || ""); } catch (e) { /* none */ } }
+      if (!tno) return { ok: false, error: "This trip does not have its number yet. Please wait a moment for it to sync, then try again." };
+      no = tno;
+    } else if (String(d.no) !== info.no) return { ok: false, taken: true, next: info.no, error: "That invoice number was just used on another phone." };
     const now = Date.now();
-    const rec = Object.assign({}, d, { no: info.no, by: who.user, at: now });
+    const rec = Object.assign({}, d, { no: no, by: who.user, at: now });
     delete rec.edBy; delete rec.edAt;
     const json = JSON.stringify(rec);
     if (json.length > 20000) return { ok: false, error: "Invoice is too large." };
-    const key = "invoices|" + info.no, row = [key, "invoices", info.no, json, now, 0];
+    const key = "invoices|" + no, row = [key, "invoices", no, json, now, 0];
     if (info.index[key]) sh.getRange(info.index[key], 1, 1, 6).setValues([row]);   // a number freed by deleting the latest invoice
     else sh.getRange(sh.getLastRow() + 1, 1, 1, 6).setValues([row]);
     try { const ls = logSheet(); ls.getRange(ls.getLastRow() + 1, 1, 1, 7).setValues([[now, who.user, who.role, "create", key, "", cap(json)]]); } catch (e) { console.error(e); }
