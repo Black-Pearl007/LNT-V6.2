@@ -319,7 +319,7 @@ function staffRemove(user){
 }
 
 /* ---------- v5 helpers ---------- */
-var APP_VER="6.8",SK="ledger_points";
+var APP_VER="6.9",SK="ledger_points";
 function allowed(t){if(t==="history")return role==="owner"&&online();return role==="owner"||(t!=="dash"&&t!=="more");}
 function sharedSettings(){var o=Object.assign({},db.settings);delete o.ta;delete o.voice;delete o.lastBackup;return o;}
 function dstr(d){return d.getFullYear()+"-"+("0"+(d.getMonth()+1)).slice(-2)+"-"+("0"+d.getDate()).slice(-2);}
@@ -898,12 +898,16 @@ function ohStats(){
 function viewHired(){
   if(hbOpen)return viewHireBill();
   var S=ohStats(),tot=sum(S,function(x){return x.bal;});
+  /* Vehicles still needing attention come first, newest trip first. Fully settled vehicles are folded away at the bottom. */
+  var hvLast=function(x){return x.tr.reduce(function(m,t){return t.date>m?t.date:m;},"");},hvDone=function(x){return x.hire>0.5&&Math.abs(x.bal)<=0.5;};
+  var hvSort=function(a,b){var la=hvLast(a),lb=hvLast(b);return la<lb?1:la>lb?-1:(a.no<b.no?-1:1);};
+  var OPEN=S.filter(function(x){return !hvDone(x);}).sort(hvSort),DONE=S.filter(hvDone).sort(hvSort);
   var h='<h2 style="margin-top:0">Other vehicles (hired)</h2><div class="acts" style="justify-content:flex-start;margin-bottom:6px"><button class="btn" data-act="new-hveh">Add vehicle</button><button class="btn ghost" data-act="new-hpay">Pay owner</button></div>'+
     '<p class="note">For vehicles you hire from other owners. Enter the hire amount on a trip (“Outside vehicle hire”) with that vehicle number and it is added here automatically. Our own vehicles are not listed.</p>';
   if(!S.length)return h+'<div class="empty">No other vehicles yet. Tap “Add vehicle” to save an owner’s details.</div>';
-  h+='<div class="stats"><div class="stat"><small>Hire still to pay</small><b class="'+(tot>0.5?"bad":"ok")+'">'+money(tot)+'</b></div><div class="stat"><small>Vehicles</small><b>'+S.length+'</b></div></div>';
+  h+='<div class="stats"><div class="stat"><small>Hire still to pay</small><b class="'+(tot>0.5?"bad":"ok")+'">'+money(tot)+'</b></div><div class="stat"><small>Vehicles</small><b>'+S.length+(DONE.length?' ('+DONE.length+' settled)':'')+'</b></div></div>';
   h+='<div class="acts" style="justify-content:flex-start;margin-bottom:6px"><button class="btn" id="hbBtn" data-act="hb-open"'+(hbCount()?"":" disabled")+'>Make bill for ticked vehicles ('+hbCount()+')</button><button class="btn ghost" data-act="hb-all">Tick all / none</button></div>';
-  h+=S.map(function(x){
+  h+=OPEN.map(function(x){
     /* "Settled" only when there is real hire and it is fully paid. A vehicle with no hire amount entered is NOT settled, its hire is simply unknown. */
     var m=x.m,cDue=r2(sum(x.tr,function(t){return tripPaid(t).due;})),cBill=r2(sum(x.tr,bill)),noHire=x.hire<=0.5&&x.paid<=0.5,st=x.bal>0.5?money(x.bal)+" to pay":x.bal<-0.5?money(-x.bal)+" paid extra":noHire?(x.tr.length?"Hire not entered":"No trips yet"):"Settled";
     return'<div class="row"><label class="chk" style="margin:0 0 6px;font-weight:500"><input type="checkbox" class="hbk" data-v="'+esc(x.no)+'"'+(hbSel[x.no]?" checked":"")+'> Tick to make a hire bill</label><div class="top"><b>'+esc(x.no)+'</b><span class="amt '+(x.bal>0.5||(noHire&&x.tr.length)?"bad":"ok")+'">'+st+'</span></div>'+(x.miss>0&&!noHire?'<div class="chips"><span class="chip">'+x.miss+' trip'+(x.miss===1?"":"s")+' without hire amount</span></div>':"")+
@@ -912,7 +916,9 @@ function viewHired(){
       '<div class="grid"><div><span>Trips</span><b>'+x.tr.length+'</b></div><div><span>Hire total</span><b>'+money(x.hire)+'</b></div><div><span>Paid to owner</span><b>'+money(x.paid)+'</b></div></div>'+(x.tr.length?'<div class="grid"><div><span>Billed to clients</span><b>'+money(cBill)+'</b></div><div><span>Clients paid</span><b class="ok">'+money(cBill-cDue)+'</b></div><div><span>Clients pending</span><b class="'+(cDue>0.5?"bad":"ok")+'">'+money(cDue)+'</b></div></div>':"")+(x.bal<=0.5&&x.hire>0.5&&cDue>0.5?'<div class="warn" style="margin-top:6px">Owner is settled, but the client has not paid ('+money(cDue)+' pending).</div>':"")+
       (x.tr.length?'<div style="margin-top:6px">'+x.tr.slice(0,5).map(function(t){return'<div class="note" data-act="edit-trip" data-id="'+t.id+'" style="cursor:pointer">'+dt(t.date)+', '+esc(t.client)+', '+esc(t.from)+' to '+esc(t.to)+' | client: '+stTxt(t)+(n(t.hire)?' — hire '+money(t.hire):' — hire not entered')+'</div>';}).join("")+(x.tr.length>5?'<div class="note">…and '+(x.tr.length-5)+' earlier trips</div>':"")+'</div>':"")+
       '<div class="acts" style="margin-top:8px;justify-content:flex-start"><button class="btn" data-act="new-hpay" data-name="'+esc(x.no)+'">Pay owner</button><button class="btn ghost" data-act="hb-one" data-name="'+esc(x.no)+'">Make bill</button><button class="btn ghost" data-act="edit-hveh" data-name="'+esc(x.no)+'">Edit details</button>'+(m.phone?'<a class="btn ghost" href="tel:'+esc(String(m.phone).replace(/[^0-9+]/g,""))+'">Call</a>':"")+'</div></div>';
-  }).join("");
+  }).join("")+(DONE.length?'<div class="row" style="padding:8px 12px"><details><summary style="cursor:pointer;font-weight:600">Settled vehicles ('+DONE.length+')</summary>'+DONE.map(function(x){
+    var m=x.m,cDue=r2(sum(x.tr,function(t){return tripPaid(t).due;})),nm=esc(x.no);
+    return'<div style="display:flex;gap:6px 10px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:8px 0;border-top:1px solid rgba(128,128,128,.25)"><label class="chk" style="margin:0"><input type="checkbox" class="hbk" data-v="'+nm+'"'+(hbSel[x.no]?" checked":"")+'> <b>'+nm+'</b></label><span class="note" style="margin:0;flex:1 1 160px">'+esc(m.owner||"")+(m.owner?" | ":"")+x.tr.length+' trip'+(x.tr.length===1?"":"s")+' | hire '+money(x.hire)+(cDue>0.5?' | <b style="color:#c62828">client pending '+money(cDue)+'</b>':"")+'</span><span><button class="btn ghost" data-act="hb-one" data-name="'+nm+'">Make bill</button> <button class="btn ghost" data-act="edit-hveh" data-name="'+nm+'">Details</button></span></div>';}).join("")+'</details></div>':"");
   var P=db.entries.filter(function(e){return e.kind==="hpay";}).sort(function(a,b){return b.date<a.date?-1:b.date>a.date?1:0;});
   if(P.length)h+='<h2>Payments to vehicle owners</h2>'+P.map(function(e){
     return'<div class="row"><div class="top"><b>'+esc(vkey(e.name))+'</b><span class="amt">'+money(e.amount)+'</span></div><div class="chips"><span class="chip">'+dt(e.date)+'</span>'+(e.mode?'<span class="chip">'+esc(e.mode)+'</span>':"")+(e.note?'<span class="chip">'+esc(e.note)+'</span>':"")+'</div>'+
